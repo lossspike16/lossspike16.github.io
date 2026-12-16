@@ -1,0 +1,227 @@
+---
+title: "模型真的变强或变弱了吗？后训练迭代中的评测可靠性"
+description: "训练里看到 5 pp 涨分，究竟是模型变强了，还是评测链路在变？聊聊确定性、Golden 基线和评测波动。"
+date: "2026-12-16"
+lang: zh
+toc-title: "目录"
+categories: [Post-training, Evaluation]
+include-in-header:
+  text: |
+    <link rel="alternate" hreflang="en" href="https://lossspike16.github.io/posts/agenteval/">
+    <link rel="alternate" hreflang="zh-CN" href="https://lossspike16.github.io/posts/agenteval/zh/">
+    <link rel="alternate" hreflang="x-default" href="https://lossspike16.github.io/posts/agenteval/">
+---
+
+```{=html}
+<nav class="article-language-switch" aria-label="Article language">
+  <span aria-current="page" lang="zh-CN">中文</span><span aria-hidden="true"> / </span><a class="no-external" target="_self" href="../" lang="en" hreflang="en">English</a>
+</nav>
+```
+
+## 引言 {#section-introduction}
+
+面向对象：LLM 训练算法、EVAL、RL 框架的开发者，还有构造 benchmark 的同学。这里的很多结论同样可以应用到 RL 框架中，因为 RL rollout 本质上也在跑这样一套 Agent Loop，欢迎一起交流。
+
+**TL;DR：**评测端到端确定性有助于提升训练迭代中指标的可解释性、实验归因效率和回归检测能力。可以先建立一个验证正确的 Golden 基线，再在链路更新时对照基线检查确定性和 bitwise 一致性，把额外的 bias 和 variance 控制下来，然后用不同 seed 比较 checkpoint 的收益。
+
+假设新增一批数据训练后，新 checkpoint 相比 baseline 高了 5 个百分点（pp）。训练优化后期越来越难提点，5 pp 已经是个不错的涨幅。但是这个结果是否足够我判断这批数据有正向的收益呢？根据笔者接触过的评测情况，很多 benchmark 多次评测的最高分和最低分就能差 **3 pp、5 pp，甚至超过 10 pp**。对于存在这类波动的 agentic 评测，**单次涨了 5 pp，还不足以说明这批数据真的有收益**。
+
+这里先假设训练侧的对照已经做好，下面主要讨论评测链路是否可靠，能不能看清 checkpoint 之间的收益。
+
+尤其在 agentic 场景里，涉及大量多轮 ENV tool call，还有 Claude Code、Codex、OpenCode 等不同的 harness。如果模型在迭代，harness、推理引擎和工具环境也都在变，最后这 5 pp 到底来自哪里，其实没那么容易分清。**我们需要知道自己在比较什么**。
+
+外部也有类似观察。《On Randomness in Agentic Evals》在 SWE-bench Verified 上对同一配置重复评测 10 次，最高分和最低分的差值能达到 6 pp。 [论文](https://arxiv.org/abs/2602.07150v3)
+
+所以我们会对同一个 checkpoint 跑很多次评测，比如 Avg@K，K 从 3、5、10，甚至更大。多跑几次取平均是常见做法，Anthropic 的评测文章也介绍了用多个 trial 处理输出波动。 [Anthropic](https://www.anthropic.com/research/demystifying-evals-for-ai-agents)
+
+然而，耗费大量资源和时间得到的 Avg@K，**仍然可能是一个带有系统性偏差、方差也很大的估计**。这些偏差和噪声会大量增加区分算法策略收益、数据收益与评测链路异常的难度，也会带来额外复测成本，严重影响训练的迭代效率。
+
+现有 benchmark 已经提供了很多优秀的任务来检验模型能力。这篇文章从训练的视角分享评测的看法，希望评测结果能更稳定，让训练迭代的判断也更有把握。下面先从一个最小的 Agent Loop 开始，我们定义 Avg@K，再看看链路里的问题和一些解决想法。至于 benchmark 的题目设计、评分标准本身是不是合理，这篇先不展开。
+
+
+## 最小化的 Agent Loop {#section-agent-loop}
+
+为了方便后续分析，我们先把 Agentic LLM 评测看作下面四个核心组件组成的系统：Harness、LLM Engine、ENV 和 Verifier。这里的 Harness 指 agent harness，也叫 scaffold；整套运行 trial、评分和聚合的系统（evaluation harness），下面仍称为评测链路。
+
+![](../agent-loop-zh.svg){fig-alt="最小 Agent Loop：Harness 在自然语言和文本侧组织上下文，通过 tokenize 和 detokenize 与 LLM Engine 的 token IDs 衔接。"}
+
+*蓝色区域是 Agent Loop，包含 Harness、LLM Engine 和 Environment。循环结束后，Harness 收集环境终态快照，与轨迹和产物一起导出，再由循环外的 Verifier 评分。*
+
+| 组件 | 主要做什么 |
+| --- | --- |
+| Harness | 把工具定义、格式化的 tool call、tool result、observations 和 history 等内容组织成自然语言 / 文本形式的 prompt，再 tokenize 成 token IDs，发给 LLM Engine；detokenize 引擎的输出后，从文本中解析 XML、JSON 等形式的 tool calls，转换成结构化调用派发给 ENV，同时做上下文管理和停止判断。 |
+| LLM Engine | 接收输入 token IDs，执行 Prefill 和 Decoding，生成输出 token IDs。内部涉及张量计算、batching、kernel 和并行执行。 |
+| ENV | 执行解析后的工具调用，更新环境状态，把文本或结构化的 tool result 返回给 Harness。有些任务还会有用户模拟器（user simulator）。 |
+| Verifier | 本文的评分组件（grader），基于 rollout 的产物、轨迹或终态打分，产出这个 trial 的 EVAL Score，可以基于规则，也可以用 LLM judge。 |
+
+简单说，Harness 主要在自然语言和文本这边工作：一边从模型输出的自然语言 / 文本中解析 tool call，转换成 ENV 能执行的结构化调用；另一边把工具定义、格式化的 tool call、tool result 和 history 组织成自然语言 / 文本形式的 prompt。LLM Engine 在 token IDs 和张量这边工作，tokenize / detokenize 把两边接起来。ENV 拿到的是解析后的工具调用，再去做读文件、改状态等具体操作。
+
+目前的端到端评测链路，大多基于这套 Agent Loop 产出轨迹和评分。当然，考虑扩展性和通用性，实际实现会复杂很多。比如推理引擎有 vLLM、SGLang 等不同 backend，harness 有 OpenCode 这样的开源实现，也有 Claude Code 这样以闭源黑盒接口使用的实现，ENV tool call 更是各不相同。后面会结合公开排查案例，讨论这类链路中可能出现的复现问题。
+
+## Avg@K 的误差 {#section-target}
+
+首先从后训练算法的角度，得明确我们在看某个 checkpoint 的 Avg@K 时，到底在衡量什么。
+
+其实我们估计的是，**这个 checkpoint 在统一 reference protocol 下的期望得分**。这里的 protocol 记为 $P$，就是提前对齐评测集、harness、工具环境、采样参数、预算和评分规则。口径变了，两个 checkpoint 也要放到同一套新口径下再比较。
+
+一次 trial 是一个 task 的一次尝试。这里说的一次 run，是把整套评测集完整跑一遍，Avg@K 就是 K 次 run 取平均。比如 Avg@3，可以理解为对同一份评测集跑三次，再看平均分。
+
+设 checkpoint 参数是 $w$，本轮评测的 task/prompt、seed 等输入记为 $x$。正确执行 $P$ 得到的真实分数记为 $y_w(x;P)$，第 $k$ 次实际观测记为 $\hat y_{w,k}$。我们想估计的期望分数，以及实际算出的 Avg@K，分别是：
+
+$$
+\mu_w(P)=\mathbb E_{x\sim Q_P}[y_w(x;P)],
+\qquad
+\widehat\mu_{w,K}=\frac{1}{K}\sum_{k=1}^{K}\hat y_{w,k}.
+$$
+
+这里，$Q_P$ 表示协议规定的评测输入分布。对于固定的评测集，每轮都跑同一批任务，保持各任务的初始 prompt 不变，只重新采样 seed 等随机输入。下面用 bias–variance 分解分析 Avg@K 的估计误差：
+
+$$
+\operatorname{MSE}(\widehat\mu_{w,K})
+=
+\underbrace{\left(\mathbb E[\widehat\mu_{w,K}]-\mu_w(P)\right)^2}_{\mathrm{Bias}^2}
++
+\underbrace{\operatorname{Var}(\widehat\mu_{w,K})}_{\mathrm{Variance}}.
+$$
+
+**第一类是 bias，也就是系统性偏差。** 比如系统里边界 case 处理不当、ENV 和 harness 的错误、依赖静默升级、配置有误，这些都是评测 pipeline 里需要识别和控制的实现问题。一旦它们以固定方向把平均分抬高或压低，就会静默污染我们的估计。这不是模型能力的自然波动，可能隐藏在聚合分数里；仅靠增加重复次数并取平均，无法消除这类系统性偏差。
+
+**第二类是 variance，也就是重复评测中的波动。** 一部分来自换 seed，本来就会采样出不同轨迹；另一部分来自链路执行。比如 prompt 和 seed 都没变，但其他并发请求变了，batch shape 也跟着变，触发不同的 kernel 或归约顺序。浮点数尾数的一点差异，可能就改变某一步的 token，再一路影响后面的轨迹和分数。
+
+所以，bug、kernel、harness、ENV 这些是我们排查的原因类别，**不能直接和 bias、variance 一一对应**。同一个问题可能把平均分测偏，也可能增加波动，得看它实际造成了什么影响。Harness、Verifier、ENV 中未受控且会影响结果的执行顺序变化，也会把额外的不确定性带进评测。
+
+基于这个分析，实际跑出来的 Avg@K 可能是一个 biased estimator with large variance。但在正确 Golden 和后续实现保持等价的前提下，我们可以得到无偏估计，并把额外的执行波动消除，只保留 seed variation。这样固定 seed 时能复现，换 seed 时才是在看我们有意保留的采样差异。
+
+## 减少评测链路不确定性的一些想法 {#section-golden}
+
+下面是一些初步的想法，整体还是围绕评测链路各个环节的确定性来做。
+
+先说清楚确定性和 bitwise 一致性。确定性就是同样的输入、状态、版本和 seed，重跑时得到同样的输出。比如推理引擎固定 prompt 和 seed，输出 token 一样；ENV 除了工具名和入参一样，还要有相同的初态，执行结果和状态变化也一样。Bitwise 则是两个相同 dtype、shape 的 tensor，在计算机表示（e.g. bf16、fp32 等）里逐 bit 一致。
+
+### 镜像和依赖
+
+**原因：**不同 task 使用不同镜像，依赖的开源 library 版本变化，可能改变工具行为，甚至让工具不可用。第三方 library 更新造成的静默错误，比直接异常更难排查和定位：程序不报错，结果却已经变了，单个 task 的得分错误还可能被整体指标掩盖。
+
+比如 TB 2.1 的更新里提到，TB 2.0 已经锁定了预构建 Docker 镜像，团队仍发现 9 个 task 的外部依赖在 benchmark 构建后发生变化。所以只锁镜像还不够，联网依赖也得考虑。 [Terminal-Bench 2.1](https://www.tbench.ai/news/terminal-bench-2-1)
+
+**方案：**锁定镜像、运行时和可控的上下游依赖，记录完整版本信息。上下游依赖有更新，要及时报错或抛出 warning，不要让它静默影响下一轮评测。能减少的外部依赖尽量减少，至少在一段比较窗口里，把版本和数据固定下来。
+
+### 推理引擎的不确定性
+
+**原因：**多轮工具调用耗时不同，每次进入推理引擎的请求数和 batch size 就会变化，进而影响 kernel 的选择和归约顺序。最后这些小的浮点差异，可能变成完全不同的输出轨迹。
+
+Thinking Machines 的公开排查就讨论了这个问题：固定 prompt、temperature 为 0，重复生成仍会得到不同结果；使用 batch-invariant kernels 后，才把输出固定下来。 [Thinking Machines](https://thinkingmachines.ai/blog/defeating-nondeterminism-in-llm-inference/)
+
+**方案：**引入 **batch-invariant 算子**，保证在约定的执行范围内，batch shape 变化时，同一请求的计算结果仍保持一致。
+
+### 工具执行
+
+很多本地 ENV 的状态本身可控（e.g. [τ-bench](https://arxiv.org/abs/2406.12045) 和 [τ²-bench](https://arxiv.org/pdf/2506.07982)），主要工作是对齐初态、保证会影响结果的执行顺序。不同 ENV 面向不同的任务和使用目标，确定性与状态重置的约定也可能不同。用于训练对比时，需要把这些约定明确并对齐。Search、Wiki 这类联网工具就更明显了，外部服务一直在更新，同样的查询过段时间可能得到不同结果。
+
+Anthropic 也强调，每次 trial 都应从干净的环境开始并相互隔离，避免残留状态带来额外噪声或把分数抬高。 [Anthropic，Step 4](https://www.anthropic.com/research/demystifying-evals-for-ai-agents)
+
+**方案：**制定 ENV 工具接口的**确定性与状态重置规范**，并将这些接口约定作为技术验收的 SOP：固定版本、初态、随机输入和调用顺序后，工具返回和状态变化应该能复现；每个 trial 都能重置到指定初态，不受之前运行的残留状态影响。这能减少训练迭代里大量不必要的排查和复测。
+
+**一个延伸想法：**联网的只读查询可以考虑版本化缓存。同一快照下，相同工具、入参和相关 context 复用固定结果；没缓存到的查询单独记录，更新数据时统一刷新版本。写状态的操作还是要从相同初态真实执行，不能拿旧返回直接顶上去。
+
+### Verifier、LLM judge 和用户模拟器
+
+Verifier 本身也可能不稳定。TB 4.1 团队用 TB 4.0 自己的 verifier 对保存的 artifacts 重打分时，发现并修复了一些 flakes。也就是说，**模型的产物没变，光评分这一步就可能变**。 [Terminal-Bench 4.1](https://www.tbench.ai/news/terminal-bench-4-1)
+
+Anthropic 的评测文章也建议优先使用确定性 grader，必要时再用 LLM grader。 [Anthropic，Step 5](https://www.anthropic.com/research/demystifying-evals-for-ai-agents)
+
+因此，重复给同一份产物打分，也应该成为回归检查的一部分。至于评分标准本身写得对不对，先作为建立正确 Golden 的前提去检查，这里不继续展开。
+
+有些任务需要使用 LLM judge 或用户模拟器。如果用外部 API，即使请求参数固定，后端的模型版本和服务行为也不是我们能完全控制的。短期可以先自部署开放权重模型，把权重、prompt、采样条件和数值路径控制在自己手里，再复用前面的确定性推理方案做验收。
+
+### Harness 的多样性和快速迭代
+
+相比以前各个 benchmark 的白盒 Agent Loop，现在很多评测会用 Claude Code、OpenCode 等 harness。不同 harness 之间存在大量差异，同一个 harness 自己也在快速迭代。在训练评测中，未经控制的 harness 变化可能显著干扰实验归因和迭代决策：模型没变，harness 变了，分数和后续的迭代判断都可能跟着变。
+
+ALE 的公开对照里，固定 OpenClaw 换 model，full-pass rate 的跨度是 18.0 pp；固定 GPT-5.5 换 harness，跨度是 6.0 pp，固定 Claude Opus 4.7 时是 5.3 pp。**这是选定配置之间的 range，不是同一配置换 seed 的波动**。 [ALE](https://agents-last-exam.org/blogs/harness-matters)
+
+**方案：****日常训练评测先固定 harness 版本**，选一个能覆盖目标任务所需功能的实现，把 sub-agent、context management 等配置也固定好。OpenCode、OpenClaw 这类开源 harness 可以作为候选。
+
+我们应该把这几件事拆开。同一个模型换不同 harness，单独看它的适配性和泛化表现；harness 自己升级，则要看这次是在保持行为做优化，还是有意改变了 prompt、工具和交互逻辑。前者对照 Golden 做链路回归检查，后者更新评测口径，再把两个 checkpoint 对齐重跑。系统变好了当然也是收益，只是不能直接算成模型权重的收益。
+
+## 通过 Golden 控制链路中的其他 bias {#section-components}
+
+评测链路还需要覆盖前面没展开的 infra 边界 case、配置错误和组件间的逻辑冲突，尤其是在快速的功能和性能迭代中。
+
+一个可行的工程目标是，在合理的 ROI 下，保证大部分 ENV 可控场景的评测链路确定性。最小情况下，就算先只做好一个可控的多轮场景，它也能成为很多共享 infra 的 ENV 在整个快速迭代过程中的回归基线。**基线先充分验证正确**，**再把确定性和 bitwise 一致性检查作为相关组件更新时的技术验收 SOP**。对于保持行为的更新，固定 checkpoint、输入和 seed，对照 Golden；有非预期差异，就先定位和处理。
+
+这里的 bitwise 检查针对约定硬件和数值设置下的关键张量，比如 logits；超出这个范围的改动，需要重新验证正确性和评测可比性。
+
+这些回归检查能减少组件更新引入的新 bias 和额外执行波动。推理引擎、harness 等公共组件的检查，也能复用到其他 ENV，再慢慢扩大覆盖范围。
+
+当然，**正确 Golden 是这里的前提**。有了这个前提，后续实现和它等价，seed 也按约定分布来选，我们的 Avg@K 就可以无偏地估计前面说的期望得分。各次 run 独立同分布、方差有限时，剩下的 seed 抽样方差是：
+
+$$
+\operatorname{Var}(\widehat\mu_{w,K})=\frac{\sigma_{\mathrm{seed}}^2}{K}.
+$$
+
+也就是固定 seed 时不再额外引入执行波动，换 seed 时保留采样多样性。
+
+## 关于确定性和多样性 {#section-diversity}
+
+一个自然的问题是，如果评测全链路都保证确定性，是否就失去了多样性？
+
+这里说的确定性，并不是要求使用 greedy decoding。模型每步先输出 logits，greedy 取 argmax，不引入采样多样性；概率采样则把处理后的 logits 转成概率分布，再从中抽取 token。Temperature 通过缩放 logits 调节分布的尖锐或平坦程度。 [Hugging Face](https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+
+概率性采样由伪随机数驱动。在输入、采样配置和数值执行一致，并保持随机数使用顺序一致的前提下，固定 seed 或恢复相同的 RNG state，也能让非 greedy 采样复现；换 seed，仍然可以得到不同轨迹。**确定性是固定条件下的可复现性，多样性是跨 seed 的概率采样对不同可能结果的探索能力，两者并不冲突。** [PyTorch](https://docs.pytorch.org/docs/2.15/notes/randomness.html)
+
+Avg@K 中可能混入链路带来的系统性偏差和额外执行波动。**这些影响需要和有意保留的采样多样性区分开**。
+
+**在正确 Golden 的前提下，固定 seed 查回归，换 seed 看模型能力**。我们的目标就是在保留多样性的同时，控制链路带来的 bias 和额外 variance，减少一遍遍复测和排查的成本。因此，应该把这些波动来源纳入统一的验收和回归检查。至于具体能少跑多少 K、节省多少资源，要在目标任务上实际测。
+
+## 训练评测中的 end2end timeout {#section-extensions}
+
+这里再聊一个训练评测的延伸选择。
+
+End2end timeout 或 wall-clock time per task，是很好地对一个模型产品的独立评估，能反映服务是否及时完成任务。但它耦合的因素太多，比如 A100 和 H20 等不同的硬件，推理工程优化，以及工具环境和负载的变化。在实际高速迭代里，这些条件往往很难一直对齐。
+
+所以对于训练频繁迭代中的评测，应该优先看模型的 token 使用效率（token efficiency），比如**固定 token budget 下，经 Verifier 核验的任务成功率**。工具限制和 token 统计口径也要一致，包括 sub-agent 消耗的 token 和触顶怎么处理。
+
+当然，timeout 是衡量产品 SLO 的一个很好指标，我们应该在更长周期的模型 release 中额外考虑，匹配好部署条件，再看完成时间和 timeout rate。日常评测里仍然可以用它停掉卡住的运行，保留记录供排查。
+
+## 局限性的讨论 {#section-limits}
+
+1. 评测全链路保证确定性的成本很高，也会影响吞吐和迭代效率，可以先从一个可控 ENV 和公共组件开始。这些误差如果持续累积，会影响对模型收益的判断，并显著增加复测资源消耗和排查成本。
+2. 控制链路波动后，seed 带来的抽样不确定性还在。究竟需要多少次重复、能省多少成本，需要结合具体 benchmark 来看。
+3. ENV 覆盖范围很广，形态也很多样，异步工具、多进程和多线程里的执行顺序也不一定好控制。这些问题目前的想法还不完善，欢迎一起讨论。
+
+## 最后 {#section-five-pp}
+
+回到开头的 5 pp，先看评测条件有没有对齐，链路更新有没有通过 Golden 检查，再换 seed 看分差是否稳定。这样才更有把握判断，下一轮数据和算法迭代该往哪里走。
+
+评测结果是训练过程中最重要的指导信号之一，直接影响数据和算法的迭代判断。训练评测尤其需要跨运行的可复现性和指标可比性；在线服务还要综合权衡延迟、吞吐和成本等要求。
+
+如果把大模型迭代看作一个 RL 任务，评测就像指导下一步行动的 reward。**带偏的反馈会让我们选错方向，太多噪声又会把真实收益淹没**。在 ROI 可控的情况下，我们有必要通过确定性、正确 Golden 和 bitwise SOP 把这些干扰控制下来，避免数据和算法的迭代被错误的评测结果带偏。
+
+## 参考资料 {#section-references}
+
+1. [Anthropic：Demystifying evals for AI agents](https://www.anthropic.com/research/demystifying-evals-for-ai-agents)
+2. [Terminal-Bench 2.1](https://www.tbench.ai/news/terminal-bench-2-1)
+3. [Terminal-Bench 4.1](https://www.tbench.ai/news/terminal-bench-4-1)
+4. [Thinking Machines：Defeating Nondeterminism in LLM Inference](https://thinkingmachines.ai/blog/defeating-nondeterminism-in-llm-inference/)
+5. [ALE：Does the Harness Matter?](https://agents-last-exam.org/blogs/harness-matters)
+6. [Bjarnason et al.：On Randomness in Agentic Evals](https://arxiv.org/abs/2602.07150v3)
+7. [Yao et al.：τ-bench: A Benchmark for Tool-Agent-User Interaction in Real-World Domains](https://arxiv.org/abs/2406.12045)
+8. [Barres et al.：τ²-Bench: Evaluating Conversational Agents in a Dual-Control Environment](https://arxiv.org/pdf/2506.07982)
+9. [Hugging Face：Generation configuration](https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+10. [PyTorch：Reproducibility](https://docs.pytorch.org/docs/2.15/notes/randomness.html)
+
+## 引用本文 {#section-citation}
+
+BibTeX:
+
+```bibtex
+@article{xiao2026agenticeval,
+  author = {Youshao Xiao},
+  title = {{Did the Model Really Get Better or Worse? Reliable Evals for Post-Training}},
+  journal = {Blog},
+  date = {2026-12-16},
+  url = {https://lossspike16.github.io/posts/agenteval/},
+  language = {English},
+}
+```
