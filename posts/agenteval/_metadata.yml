@@ -1,0 +1,14 @@
+author: Youshao Xiao
+number-sections: false
+toc: true
+toc-depth: 2
+toc-expand: 2
+body-classes: eval-article
+format:
+  html:
+    toc-location: left
+    css: article.css
+    grid:
+      body-width: 900px
+      sidebar-width: 240px
+      margin-width: 60px

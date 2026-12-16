@@ -6,6 +6,8 @@ body-classes: archive-page
 listing:
   id: all-posts
   contents: posts
+  exclude:
+    lang: "zh*"
   sort: "date desc"
   template: templates/posts.ejs.md
   date-format: "YYYY-MM-DD"
