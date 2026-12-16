@@ -1,0 +1,11 @@
+# Shared defaults for future articles. No article is published by this file.
+author: lossspike
+toc: true
+toc-depth: 3
+number-sections: true
+date-format: "YYYY-MM-DD"
+reference-location: margin
+citation-location: margin
+link-citations: true
+footnotes-hover: true
+comments: false
