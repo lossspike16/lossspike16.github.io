@@ -1,0 +1,17 @@
+/* Article-only layout: a floating contents column and comfortable long reads. */
+.eval-article .quarto-title h1.title { font-size: clamp(1.8rem, 2.6vw, 2.25rem); line-height: 1.35; letter-spacing: -.025em; }
+.eval-article #title-block-header .description { display: none; }
+.eval-article #title-block-header { margin-bottom: 1.2rem; }
+.eval-article .article-language-switch { display: flex; justify-content: flex-end; gap: .45rem; margin-bottom: 1.5rem; font-size: .82rem; color: var(--note-muted); }
+.eval-article .article-language-switch a { color: var(--note-ink); }
+.eval-article h2 { font-size: 1.5rem; }
+.eval-article h3 { font-size: 1.15rem; }
+.eval-article #TOC { font-size: .78rem; }
+.eval-article #TOC .nav-link { padding-block: .45rem; }
+.eval-article figure { margin-block: 2rem; }
+.eval-article figure img { background: #fff; border-radius: 4px; padding: .5rem; }
+.eval-article .katex-display, .eval-article mjx-container[display="true"] { overflow-x: auto; overflow-y: hidden; padding-block: .6rem; }
+@media (max-width: 767px) {
+  .eval-article .quarto-title h1.title { font-size: 1.8rem; }
+  .eval-article h2 { font-size: 1.3rem; }
+}
