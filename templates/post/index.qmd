@@ -1,0 +1,33 @@
+---
+title: "Article title"
+description: "A brief description of the question this article explores."
+date: "2026-12-17"
+categories: [LLM, RL]
+draft: true
+bibliography: references.bib
+---
+
+## The question
+
+Start writing here.
+
+## Analysis
+
+Inline math: $J(\theta)$. Display math:
+
+$$
+J(\theta) = \mathbb{E}_{\tau \sim \pi_\theta}[R(\tau)]
+$$
+
+Add BibTeX entries to `references.bib` and cite them with `[@citation-key]`.
+
+Keep figures in this article's directory. Insert one with `![Caption](figure.svg){#fig-example}`, then refer to it with `@fig-example`.
+
+## Discussion
+
+State the conclusions, assumptions, and open questions.
+
+## References {.unnumbered}
+
+::: {#refs}
+:::
