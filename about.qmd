@@ -5,3 +5,5 @@ body-classes: about-page
 ---
 
 Just a fan of LLM, Deep Learning and Statistical Machine Learning
+
+Email: [Shawnzqy2016@gmail.com](mailto:Shawnzqy2016@gmail.com){.no-external target="_self"}
