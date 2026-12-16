@@ -1,0 +1,23 @@
+/*-- scss:defaults --*/
+$body-bg: #1e201f;
+$body-color: #e8e6e1;
+$primary: #e2a48c;
+$link-color: #e2a48c;
+$navbar-bg: #1e201f;
+$navbar-fg: #e8e6e1;
+$navbar-hl: #e2a48c;
+$border-color: #414440;
+$code-bg: #2b2f2c;
+$code-color: #efb69e;
+$font-family-sans-serif: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+$headings-font-weight: 600;
+
+/*-- scss:rules --*/
+:root {
+  --note-bg: #1e201f;
+  --note-surface: #272b28;
+  --note-ink: #e8e6e1;
+  --note-muted: #b0b2a9;
+  --note-line: #414440;
+  --note-accent: #e2a48c;
+}
