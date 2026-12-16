@@ -1,0 +1,74 @@
+project:
+  type: website
+  output-dir: _site
+  render:
+    - index.qmd
+    - archive.qmd
+    - about.qmd
+    - 404.qmd
+    - "posts/**/*.qmd"
+    - "!templates/**"
+  resources:
+    - assets/
+
+website:
+  title: "lossspike"
+  description: "Notes on language models, reinforcement learning, and the systems behind them."
+  site-url: https://lossspike16.github.io
+  favicon: assets/favicon.svg
+  draft-mode: gone
+  open-graph: true
+  search:
+    location: navbar
+    type: overlay
+  navbar:
+    background: light
+    title: "lossspike<span class='brand-dot'>.</span>"
+    left:
+      - href: index.qmd
+        text: Home
+      - href: archive.qmd
+        text: Writing
+      - href: about.qmd
+        text: About
+    right:
+      - icon: github
+        href: https://github.com/lossspike16
+        aria-label: GitHub
+  page-footer:
+    border: false
+    left: "© 2026 lossspike"
+    right: "Built with [Quarto](https://quarto.org/) · Hosted on [GitHub Pages](https://pages.github.com/)"
+
+lang: en
+language:
+  title-block-published: "Published"
+  title-block-modified: "Updated"
+  title-block-author-single: "Author"
+  section-title-abstract: "Abstract"
+format:
+  html:
+    theme:
+      light: [cosmo, theme.scss]
+      dark: [cosmo, theme-dark.scss]
+    css: styles.css
+    mainfont: 'system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif'
+    monofont: '"SFMono-Regular", Consolas, "Liberation Mono", monospace'
+    fontsize: 17px
+    linestretch: 1.8
+    toc: true
+    toc-title: On this page
+    toc-depth: 3
+    anchor-sections: true
+    code-copy: true
+    code-overflow: wrap
+    highlight-style: a11y
+    html-math-method: mathjax
+    link-external-newwindow: true
+    smooth-scroll: true
+    grid:
+      body-width: 780px
+      sidebar-width: 220px
+      margin-width: 240px
+execute:
+  freeze: auto
