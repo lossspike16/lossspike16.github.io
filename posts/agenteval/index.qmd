@@ -1,0 +1,227 @@
+---
+title: "Did the Model Really Get Better or Worse? Reliable Evals for Post-Training"
+description: "A 5 pp gain after training: did the model improve, or did the eval stack change? A training perspective on determinism, Golden baselines, and measurement noise."
+date: "2026-12-16"
+lang: en
+toc-title: "Contents"
+categories: [Post-training, Evaluation]
+include-in-header:
+  text: |
+    <link rel="alternate" hreflang="en" href="https://lossspike16.github.io/posts/agenteval/">
+    <link rel="alternate" hreflang="zh-CN" href="https://lossspike16.github.io/posts/agenteval/zh/">
+    <link rel="alternate" hreflang="x-default" href="https://lossspike16.github.io/posts/agenteval/">
+---
+
+```{=html}
+<nav class="article-language-switch" aria-label="Article language">
+  <span aria-current="page" lang="en">English</span><span aria-hidden="true"> / </span><a class="no-external" target="_self" href="zh/" lang="zh-CN" hreflang="zh-CN">中文</a>
+</nav>
+```
+
+## Introduction {#section-introduction}
+
+This post is for people working on LLM training, agent evals, RL infrastructure, and benchmark design. Much of the discussion also applies to RL systems: RL rollout generation runs through essentially the same agent loop. I'd welcome a discussion.
+
+**TL;DR:** End-to-end determinism makes eval scores easier to interpret, gains easier to attribute, and regressions easier to catch during training. Start with a Golden baseline: a reference implementation of the eval pipeline validated for correctness. Then check determinism and bitwise equality against that baseline as the stack changes. Control the bias and extra variance introduced by the stack, then compare checkpoints across seeds.
+
+Suppose we train on an additional batch of data, and the new checkpoint scores 5 percentage points (pp) above the baseline. Gains become harder to find late in training, so 5 pp would be a good improvement. But is that enough to conclude that the data helped? In evaluation work I have been involved in, the gap between the highest and lowest scores across repeated runs on many benchmarks can be **3 pp, 5 pp, or even more than 10 pp**. For agentic evals with variation on this scale, **a single 5 pp gain is not enough to establish a benefit from the data**.
+
+I'll assume the training comparison is otherwise controlled; here, the question is whether the eval pipeline lets us reliably measure the difference between checkpoints.
+
+Agentic evals make this especially difficult. They involve many turns of tool use and interaction with an environment, with harnesses such as Claude Code, Codex, and OpenCode. If the model is changing while the harness, inference engine, and tools are also changing, where did those 5 pp come from? **We need to know what we're comparing**.
+
+Public results show similar variation. In *On Randomness in Agentic Evals*, ten repeated runs of the same configuration on SWE-bench Verified produced a maximum-to-minimum score range of up to 6 pp. [Paper](https://arxiv.org/abs/2602.07150v3)
+
+So we evaluate the same checkpoint repeatedly and report something like Avg@K, with K set to 3, 5, 10, or more. Averaging repeated evaluations is common practice. Anthropic's guide to agent evals also discusses running multiple trials to account for output variability. [Anthropic](https://www.anthropic.com/research/demystifying-evals-for-ai-agents)
+
+Yet after spending all that time and compute, **Avg@K can still be a biased estimator with high variance**. Bias and noise make it much harder to separate gains from algorithms or data from problems in the eval pipeline. They also force us to rerun evaluations, seriously slowing down training iteration.
+
+Existing benchmarks provide many excellent tasks for testing model capabilities. This post looks at evals from a training perspective, with the goal of making eval feedback more stable and training decisions more reliable. We'll start with a minimal agent loop, define Avg@K, and work through problems in the stack and some ideas for fixing them. This post does not cover the broader question of whether a benchmark's task design and scoring criteria are appropriate.
+
+
+## A minimal agent loop {#section-agent-loop}
+
+For this discussion, let's view an agentic LLM eval as a system with four core components: the Harness, LLM Engine, Environment (ENV), and Verifier. Here, Harness means the agent harness, also called a scaffold: the code that turns model calls into an agent's interaction with tools and the environment. I'll use eval pipeline for the full evaluation harness that runs trials, grades results, and aggregates scores.
+
+![](agent-loop-en.svg){fig-alt="A minimal agent loop: the harness assembles text context and dispatches tool calls, while tokenization and detokenization connect it to the LLM engine's token IDs."}
+
+*The blue region is the Agent Loop: Harness, LLM Engine, and Environment. Once the loop ends, the harness captures the final environment state and exports that snapshot with the trajectory and artifacts for the verifier to score outside the loop.*
+
+| Component | What it does |
+| --- | --- |
+| Harness | Assemble tool definitions, formatted tool calls, tool results, observations, and interaction history into text prompts, then tokenize them for the LLM engine. Detokenize model outputs, parse tool calls expressed in formats such as XML or JSON, and dispatch structured calls to the environment. Also manage context and stopping conditions. |
+| LLM Engine | Consume input token IDs, perform prefill and decoding, and generate output token IDs. Internally, this involves tensor operations, batching, kernels, and parallel execution. |
+| Environment (ENV) | Execute parsed tool calls, update environment state, and return text or structured tool results to the harness. Some tasks also involve a user simulator. |
+| Verifier | The grading component (grader) in this post: it scores a trial's artifacts, trajectory, or final environment state using code-based checks or an LLM judge. Its output is the EVAL Score in the diagram. |
+
+Put simply, the harness mainly operates on natural language and text. In one direction, it parses tool calls from the model's text output and turns them into structured calls the environment can execute. In the other, it assembles tool definitions, formatted calls, tool results, and history into the model's text prompt. The LLM engine operates on token IDs and tensors; tokenization and detokenization connect the two sides. The environment receives the parsed calls and performs operations such as reading files or changing state.
+
+Most end-to-end eval pipelines produce trajectories and scores through this kind of agent loop. Real implementations are much more complex because they need to support a wide range of tasks at scale. Inference backends include vLLM and SGLang. Harnesses include open-source implementations such as OpenCode, as well as closed-source ones such as Claude Code that can be used through black-box interfaces. Environment tools vary even more. The examples below examine reproducibility issues that can arise in these pipelines.
+
+## Error in Avg@K {#section-target}
+
+From a post-training perspective, we first need to be clear about what a checkpoint's Avg@K is supposed to measure.
+
+We're estimating **its expected score under a common reference evaluation protocol**. Call that protocol $P$: the evaluation suite, harness, tool environment, sampling settings, resource budget, and grading rules agreed in advance. If the protocol changes, both checkpoints need to be evaluated under the same new protocol.
+
+A **trial** is one attempt at one task. In this post, an **evaluation run** means executing the entire suite, and **Avg@K** is the mean score over K such runs. Avg@3 means running the same suite three times and averaging the three suite-level scores.
+
+Let $w$ denote the checkpoint parameters and $x$ collect the tasks/prompts, seeds, and other inputs for this evaluation run. Write $y_w(x;P)$ for the true run score under a correct execution of $P$, and $\hat y_{w,k}$ for the observed score on run $k$. The expected score we want and the Avg@K we actually compute are:
+
+$$
+\mu_w(P)=\mathbb E_{x\sim Q_P}[y_w(x;P)],
+\qquad
+\widehat\mu_{w,K}=\frac{1}{K}\sum_{k=1}^{K}\hat y_{w,k}.
+$$
+
+Here, $Q_P$ is the protocol-defined distribution of evaluation inputs. For a fixed evaluation suite, every run evaluates the same tasks with the same initial prompts; only the seeds and other designated random inputs are resampled. We use the bias–variance decomposition to analyze the estimation error of Avg@K:
+
+$$
+\operatorname{MSE}(\widehat\mu_{w,K})
+=
+\underbrace{\left(\mathbb E[\widehat\mu_{w,K}]-\mu_w(P)\right)^2}_{\mathrm{Bias}^2}
++
+\underbrace{\operatorname{Var}(\widehat\mu_{w,K})}_{\mathrm{Variance}}.
+$$
+
+**The first component is bias: a systematic error in the estimate.** Mishandled edge cases in the system, environment or harness bugs, silent dependency upgrades, and misconfigurations are implementation issues that need to be identified and controlled in the eval pipeline. When they systematically raise or lower the mean score, they silently contaminate the estimate. The aggregate score can hide the problem. Running the eval more times and averaging the results will not remove that bias.
+
+**The second component is variance: run-to-run variation.** Some comes from changing seeds and sampling different trajectories. Some comes from execution nondeterminism. Even with the prompt and seed fixed, a different mix of concurrent requests can change the batch shape and trigger a different kernel or reduction order. A tiny floating-point difference can change one token, then propagate through the trajectory and change the final score.
+
+Bugs, kernels, harnesses, and environments are categories of causes to investigate. **They do not map one-to-one to bias and variance**. The same issue can shift the mean, increase variance, or do both, depending on its actual effect. Uncontrolled changes in execution order within the harness, verifier, or environment can also add noise when they affect the result.
+
+The Avg@K we observe can therefore be a biased estimator with high variance. But given a correct Golden baseline, subsequent implementations that remain behaviorally equivalent, and random inputs drawn from the specified distribution, we can obtain an unbiased estimate and eliminate extra execution variance. What remains is seed-to-seed variation. Fixing the seed reproduces the execution; changing it gives us the sampling variation we intended to preserve.
+
+## Some ideas for reducing uncertainty in the eval stack {#section-golden}
+
+These are some initial ideas, centered on making each part of the eval stack deterministic.
+
+First, what do determinism and bitwise equality mean here? **Determinism** means getting the same output when the inputs, state, versions, and seed are the same. For inference, the same prompt and seed should produce the same output tokens. For an environment tool, the same tool name and arguments must also start from the same state, producing the same result and state transition. **Bitwise equality** means that two tensors with the same dtype and shape are identical bit for bit in their computer representation (e.g., bf16 or fp32).
+
+### Container images and dependencies
+
+**Cause:** Tasks use different container images and depend on different open-source libraries. A library update can change a tool's behavior or make it unavailable. Silent failures caused by dependency updates are harder to diagnose than explicit exceptions: the program keeps running, but the result has changed. An aggregate metric can hide errors in individual task scores.
+
+Terminal-Bench 2.1 provides a concrete example. Although TB 2.0 had pinned prebuilt Docker images, the team found nine tasks whose external dependencies had changed since the benchmark was built. Pinning the images was not enough; network dependencies mattered too. [Terminal-Bench 2.1](https://www.tbench.ai/news/terminal-bench-2-1)
+
+**Solution:** Pin container images, runtimes, and dependencies we control, and record their exact versions. Dependency changes should raise an error or warning so that they cannot silently affect the next eval. Minimize external dependencies where possible, and at least freeze versions and data for the period over which checkpoints are being compared.
+
+### Nondeterminism in the inference engine
+
+**Cause:** Tool calls take different amounts of time, so requests arrive at the inference engine in different combinations. Batch sizes and shapes change, affecting kernel selection and reduction order. Small floating-point differences can eventually produce entirely different trajectories.
+
+Thinking Machines documented this problem: repeated generation with a fixed prompt and temperature set to zero could still produce different outputs. Batch-invariant kernels made the outputs reproducible. [Thinking Machines](https://thinkingmachines.ai/blog/defeating-nondeterminism-in-llm-inference/)
+
+**Solution:** Use **batch-invariant kernels** so that, within the supported execution conditions, a request produces the same numerical results even when the batch shape changes.
+
+### Tool execution
+
+Many local environments have state we can control (e.g., [τ-bench](https://arxiv.org/abs/2406.12045) and [τ²-bench](https://arxiv.org/pdf/2506.07982)). The main work is restoring the same initial state and preserving execution order wherever it affects the result. Environments are built for different tasks and goals, so their determinism and state-reset guarantees may differ. Training comparisons need these guarantees to be explicit and aligned. Networked tools such as search and wiki lookup make the problem more obvious: external services keep changing, so the same query may return different results later.
+
+Anthropic's eval guide also calls for isolated trials starting from a clean environment, so leftover state does not add noise or artificially inflate scores. [Anthropic, Step 4](https://www.anthropic.com/research/demystifying-evals-for-ai-agents)
+
+**Solution:** Define a **determinism and state-reset specification** for the environment's tool interfaces, and make conformance checks part of their technical acceptance SOP. The specification should require reproducible tool results and state transitions when the version, initial state, random inputs, and tool-call order are fixed. Each trial must also be resettable to its specified initial state, without state leaking from earlier trials. This can eliminate a substantial amount of unnecessary debugging and repeated evaluation during training.
+
+**An extension:** Consider a versioned response cache for read-only network queries. Within a fixed snapshot, the same tool, arguments, and relevant context reuse the same response. Log cache misses separately, and refresh the data through explicit snapshot versions. State-changing operations still need to execute from the same initial state; a cached response cannot replace the actual operation.
+
+### Verifiers, LLM judges, and user simulators
+
+Verifiers can be flaky too. While preparing TB 4.1, the team found and fixed additional verifier flakes by regrading saved TB 4.0 artifacts with the original TB 4.0 verifiers. **The agent's artifacts had not changed, but grading them again could change the score**. [Terminal-Bench 4.1](https://www.tbench.ai/news/terminal-bench-4-1)
+
+Anthropic's eval guide also recommends deterministic graders where possible, and LLM graders where needed. [Anthropic, Step 5](https://www.anthropic.com/research/demystifying-evals-for-ai-agents)
+
+Regrading the same saved artifacts should therefore be part of regression testing. The correctness of the grading rules is something to establish before calling a baseline correct; I will leave that broader discussion outside this post.
+
+Some tasks need an LLM judge or a model acting as a simulated user. When that model is accessed through an external API, fixing request parameters does not give us full control over the backend model version or serving behavior. A practical near-term option is to self-host an open-weight model, control its weights, prompts, sampling settings, and numerical execution, and apply the deterministic inference checks discussed above.
+
+### Harness diversity and rapid iteration
+
+Many evals have moved from benchmark-specific, white-box agent loops to harnesses such as Claude Code or OpenCode. Harnesses differ substantially, and each is evolving rapidly. For training evals, uncontrolled harness changes can substantially confound comparisons and subsequent training decisions: the model has not changed, but the harness has, and both the score and the next training decision can change with it.
+
+In the Agents' Last Exam (ALE) comparison, the model sweep with OpenClaw held fixed spans 18.0 pp in full-pass rate. The harness sweep with GPT-5.5 held fixed spans 6.0 pp; with Claude Opus 4.7 held fixed, it spans 5.3 pp. **These are ranges across selected configurations, not seed-to-seed variation within a single configuration**. [ALE](https://agents-last-exam.org/blogs/harness-matters)
+
+**Solution:** **Pin the harness version for routine training evals**. Choose an implementation with the capabilities the target tasks need, and pin the configuration too, including sub-agent delegation and context management. Open-source harnesses such as OpenCode and OpenClaw are possible choices.
+
+We should keep these comparisons separate. Holding the model fixed and changing harnesses tests its adaptability across harnesses. Upgrading a harness is a different question: does the update preserve behavior, or intentionally change prompts, tools, or interaction logic? For a behavior-preserving update, run pipeline regression checks against the Golden baseline. For an intentional change, update the evaluation protocol and rerun both checkpoints under it. System improvements are valuable, but we cannot attribute them directly to changes in model weights.
+
+## Controlling other sources of bias with a Golden baseline {#section-components}
+
+Eval pipelines also need checks for infrastructure edge cases, misconfigurations, and conflicting component logic, especially as features and performance optimizations evolve rapidly.
+
+A practical goal is to make most eval settings with controllable environments deterministic at a reasonable engineering cost. At a minimum, even one controlled multi-turn setting can serve as a regression baseline throughout rapid iteration for many environments sharing the same infrastructure. **First, thoroughly validate that baseline for correctness**. Then **make determinism and bitwise checks part of the standard operating procedure (SOP)** for validating updates to the relevant components. For updates intended to preserve behavior, fix the checkpoint, inputs, and seed, and compare against the Golden baseline. Investigate and resolve unexpected differences before accepting the update.
+
+The bitwise checks compare key tensors, such as logits, within agreed hardware and numerical settings. Changes outside that scope need a fresh check of correctness and eval comparability.
+
+These regression checks reduce the risk of introducing new bias or extra execution variance when components change. Checks for shared components such as the inference engine and harness can then be reused across environments as coverage grows.
+
+**A correct Golden baseline is the premise**. If subsequent implementations remain behaviorally equivalent and seeds are sampled from the specified distribution, Avg@K can estimate the target expected score without bias. With independent, identically distributed runs and finite variance, the remaining sampling variance is:
+
+$$
+\operatorname{Var}(\widehat\mu_{w,K})=\frac{\sigma_{\mathrm{seed}}^2}{K}.
+$$
+
+At a fixed seed, there is no extra execution variance; across seeds, sampling diversity remains.
+
+## Determinism and diversity {#section-diversity}
+
+A natural question is whether making the whole eval deterministic removes diversity.
+
+Determinism here does not mean switching to greedy decoding. At each step, the model produces logits. Greedy decoding takes the argmax and introduces no sampling diversity; probabilistic sampling converts the processed logits into a probability distribution and draws a token from it. Temperature rescales the logits to make the distribution sharper or flatter. [Hugging Face](https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+
+Pseudorandom numbers drive probabilistic sampling. With the inputs, sampling configuration, numerical execution, and random-number consumption order held fixed, setting the same seed or restoring the same RNG state can reproduce a non-greedy sampling trajectory. Different seeds can still produce different trajectories. **Determinism is reproducibility under fixed conditions; diversity is the ability of probabilistic sampling across seeds to explore different possible outputs. The two do not conflict.** [PyTorch](https://docs.pytorch.org/docs/2.15/notes/randomness.html)
+
+Pipeline bias and extra execution noise can enter Avg@K. **These effects should be distinguished from the sampling diversity we intend to preserve**.
+
+**With a correct Golden baseline, use fixed seeds to catch regressions and different seeds to compare model performance**. The goal is to preserve diversity while controlling pipeline bias and extra variance, so we spend less time debugging and rerunning evals. These sources of variation should therefore be covered by consistent validation and regression checks. How much we can reduce K, and how much compute we save, still needs to be measured on the target tasks.
+
+## End-to-end timeouts in training evals {#section-extensions}
+
+Here is another evaluation choice to consider from the training perspective.
+
+An end-to-end timeout or wall-clock time per task is a useful measure when evaluating a model product in its own right: does the service complete the task promptly? But it is sensitive to many factors outside the model, including hardware such as A100 and H20, inference optimizations, tool environments, and system load. During rapid iteration, keeping all of these conditions comparable is often impractical.
+
+For frequent training evals, we should prioritize the model's token efficiency, for example **verified task success rate under a fixed token budget**. Tool limits and token accounting must also match, including tokens consumed by sub-agents and how budget exhaustion is handled.
+
+Timeouts are still useful for assessing product service-level objectives (SLOs). We should include completion time and timeout rate in periodic model release evaluations under comparable deployment conditions. Routine evals can still use timeouts to stop stalled executions and retain the records for diagnosis.
+
+## Limitations {#section-limits}
+
+1. Making the full eval stack deterministic is expensive and can reduce throughput and slow iteration. We can start with one controllable environment and the shared components. As these errors accumulate, they can distort conclusions about model improvements and substantially increase the compute spent on reruns and the time spent debugging.
+2. Controlling execution noise does not remove sampling uncertainty across seeds. How many repetitions we need, and how much we save, depends on the benchmark.
+3. Environments span a very broad range of settings and vary greatly. Execution order can be difficult to control across asynchronous tools, processes, and threads. These ideas are not complete; I would welcome further discussion.
+
+## Closing thoughts {#section-five-pp}
+
+Back to that 5 pp gain: first check that the evaluation conditions match and that stack updates have passed the Golden regression checks. Then compare across seeds to see whether the gain holds up. This gives a firmer basis for deciding where the next data or algorithm iteration should go.
+
+Eval results are among the most important signals guiding training decisions. Training evals place particular emphasis on reproducibility and comparability across runs; online services also need to balance latency, throughput, and cost.
+
+If we view model development as an RL task, eval feedback is like the reward guiding the next action. **Biased feedback can send us in the wrong direction; too much noise can bury real improvements**. Where the engineering investment has an acceptable ROI, we should use determinism, a correct Golden baseline, and a bitwise regression SOP to control these effects, so that faulty eval results do not steer our data and algorithm work off course.
+
+## References {#section-references}
+
+1. [Anthropic: Demystifying evals for AI agents](https://www.anthropic.com/research/demystifying-evals-for-ai-agents)
+2. [Terminal-Bench 2.1](https://www.tbench.ai/news/terminal-bench-2-1)
+3. [Terminal-Bench 4.1](https://www.tbench.ai/news/terminal-bench-4-1)
+4. [Thinking Machines: Defeating Nondeterminism in LLM Inference](https://thinkingmachines.ai/blog/defeating-nondeterminism-in-llm-inference/)
+5. [ALE: Does the Harness Matter?](https://agents-last-exam.org/blogs/harness-matters)
+6. [Bjarnason et al.: On Randomness in Agentic Evals](https://arxiv.org/abs/2602.07150v3)
+7. [Yao et al.: τ-bench: A Benchmark for Tool-Agent-User Interaction in Real-World Domains](https://arxiv.org/abs/2406.12045)
+8. [Barres et al.: τ²-Bench: Evaluating Conversational Agents in a Dual-Control Environment](https://arxiv.org/pdf/2506.07982)
+9. [Hugging Face: Generation configuration](https://huggingface.co/docs/transformers/main/en/main_classes/text_generation)
+10. [PyTorch: Reproducibility](https://docs.pytorch.org/docs/2.15/notes/randomness.html)
+
+## Citation {#section-citation}
+
+BibTeX:
+
+```bibtex
+@article{xiao2026agenticeval,
+  author = {Youshao Xiao},
+  title = {{Did the Model Really Get Better or Worse? Reliable Evals for Post-Training}},
+  journal = {Blog},
+  date = {2026-12-16},
+  url = {https://lossspike16.github.io/posts/agenteval/},
+  language = {English},
+}
+```
