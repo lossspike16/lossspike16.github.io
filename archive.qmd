@@ -1,0 +1,21 @@
+---
+title: "Writing"
+description: "Learning notes, technical observations, and questions worth thinking through."
+toc: false
+body-classes: archive-page
+listing:
+  id: all-posts
+  contents: posts
+  sort: "date desc"
+  template: templates/posts.ejs.md
+  date-format: "YYYY-MM-DD"
+  page-size: 20
+---
+
+```{=html}
+<div class="home-empty empty-state">
+  <span class="empty-mark" aria-hidden="true">∗</span>
+  <div><h2>A blank page, for the next idea.</h2><p>No posts yet. New writing will appear here.</p></div>
+</div>
+<div id="all-posts"></div>
+```
