@@ -1,0 +1,36 @@
+---
+title: "Home"
+pagetitle: "lossspike · Notes"
+title-block-banner: false
+page-layout: full
+toc: false
+body-classes: home-page
+listing:
+  id: latest-posts
+  contents: posts
+  sort: "date desc"
+  template: templates/posts.ejs.md
+  date-format: "YYYY-MM-DD"
+  page-size: 6
+---
+
+```{=html}
+<section class="intro" aria-labelledby="intro-title">
+  <p class="eyebrow"><span class="small-rule" aria-hidden="true"></span> A PERSONAL NOTEBOOK</p>
+  <h1 id="intro-title">Notes on learning,<br>reasoning &amp; building<span class="accent">.</span></h1>
+  <p class="intro-description">A personal notebook on language models, reinforcement learning,<br class="desktop-break"> and the systems behind them.</p>
+  <p class="intro-topics" lang="en">Language models <span>·</span> Reinforcement learning <span>·</span> Systems</p>
+  <a class="text-link intro-link" href="about.html">About this notebook <span aria-hidden="true">↗</span></a>
+</section>
+<section class="writing-section" aria-labelledby="writing-title">
+  <div class="section-heading">
+    <div><p class="eyebrow">THE NOTEBOOK</p><h2 id="writing-title">Recent writing</h2></div>
+    <a class="text-link" href="archive.html">All posts <span aria-hidden="true">→</span></a>
+  </div>
+  <div class="home-empty empty-state">
+    <span class="empty-mark" aria-hidden="true">∗</span>
+    <div><h3>A blank page, for the next idea.</h3><p>No posts yet. Notes and longer reads will find a home here.</p></div>
+  </div>
+  <div id="latest-posts"></div>
+</section>
+```
