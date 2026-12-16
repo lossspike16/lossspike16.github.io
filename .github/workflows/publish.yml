@@ -24,8 +24,16 @@ jobs:
         uses: quarto-dev/quarto-actions/setup@v2
         with:
           version: '1.11.9'
+      - name: Preserve libraries for cached pages
+        if: github.event_name != 'pull_request'
+        uses: actions/cache@v4
+        with:
+          path: _site/site_libs
+          key: pages-libraries-${{ runner.os }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            pages-libraries-${{ runner.os }}-
       - name: Render website
-        run: quarto render
+        run: quarto render --no-clean
       - name: Upload Pages artifact
         if: github.event_name != 'pull_request'
         uses: actions/upload-pages-artifact@v4
