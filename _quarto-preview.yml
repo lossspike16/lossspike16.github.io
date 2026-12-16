@@ -1,0 +1,3 @@
+# Show drafts only when this local preview profile is selected.
+website:
+  draft-mode: visible
