@@ -49,8 +49,9 @@ language:
 format:
   html:
     theme:
-      light: [cosmo, theme.scss]
       dark: [cosmo, theme-dark.scss]
+      light: [cosmo, theme.scss]
+    respect-user-color-scheme: false
     css: styles.css
     mainfont: 'system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif'
     monofont: '"SFMono-Regular", Consolas, "Liberation Mono", monospace'
