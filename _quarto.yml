@@ -35,6 +35,9 @@ website:
       - icon: github
         href: https://github.com/lossspike16
         aria-label: GitHub
+      - icon: envelope
+        href: mailto:Shawnzqy2016@gmail.com
+        aria-label: Email
   page-footer:
     border: false
     left: "© 2026 lossspike"
